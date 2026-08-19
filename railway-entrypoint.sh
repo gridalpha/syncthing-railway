@@ -10,6 +10,44 @@ PGID="${PGID:-1000}"
 
 log() { echo "railway-entrypoint: $*"; }
 
+# Seed the folder Syncthing would normally create on a first run of its own.
+# `syncthing generate` writes config.xml before the server ever starts, so the
+# server sees an existing config and skips that step — which would leave a fresh
+# deployment with no folder at all. That matters more here than it looks: a folder
+# the operator then creates by hand at a path *outside* /var/syncthing lives on the
+# container layer and is silently discarded on the next deploy. Shipping one that
+# is already inside the volume removes that trap.
+seed_default_folder() {
+    set +e
+    apikey="${STGUIAPIKEY:-}"
+    if [ -z "$apikey" ]; then
+        apikey="$(sed -n 's:.*<apikey>\(.*\)</apikey>.*:\1:p' "${CONF_DIR}/config.xml" 2>/dev/null | head -1)"
+    fi
+    if [ -z "$apikey" ]; then
+        log "WARNING: no API key found; skipping default folder creation"
+        return
+    fi
+    api="http://127.0.0.1:${PORT:-8384}"
+    i=0
+    while [ "$i" -lt 60 ]; do
+        if curl -fsS -m 2 -H "X-API-Key: ${apikey}" "${api}/rest/system/ping" >/dev/null 2>&1; then
+            if curl -fsS -m 5 -X POST -H "X-API-Key: ${apikey}" \
+                    -H 'Content-Type: application/json' \
+                    -d "{\"id\":\"default\",\"label\":\"Default Folder\",\"path\":\"${DATA_ROOT}/Sync\",\"type\":\"sendreceive\"}" \
+                    "${api}/rest/config/folders" >/dev/null 2>&1; then
+                log "created Default Folder at ${DATA_ROOT}/Sync"
+            else
+                log "WARNING: could not create the default folder; add one from the GUI"
+            fi
+            return
+        fi
+        i=$((i + 1))
+        sleep 2
+    done
+    log "WARNING: GUI API never answered; skipping default folder creation"
+}
+
+
 # --- GUI listen address -----------------------------------------------------
 # The image bakes STGUIADDRESS=0.0.0.0:8384. Railway's health check probes $PORT,
 # so let PORT be authoritative and keep the two from ever disagreeing.
@@ -87,6 +125,10 @@ if [ "$first_run" = "1" ] && [ -f "${CONF_DIR}/config.xml" ]; then
     # Echo what actually landed — a silently-missed sed is otherwise invisible.
     grep -oE '<(natEnabled|localAnnounceEnabled|urAccepted)>[^<]*</[a-zA-Z]+>' \
         "${CONF_DIR}/config.xml" | sed 's/^/railway-entrypoint:   /' || true
+fi
+
+if [ "$first_run" = "1" ]; then
+    seed_default_folder &
 fi
 
 log "handing over to the image entrypoint"
